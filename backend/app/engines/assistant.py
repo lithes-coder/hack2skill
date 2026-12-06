@@ -18,6 +18,7 @@ from app.models import (
     AssistantSuggestedAction,
     DashboardSnapshot,
     RiskLevel,
+    UserRole,
 )
 
 
@@ -175,24 +176,26 @@ def answer_assistant_query(
                 "after_days": new_days,
                 "new_daily_demand": new_demand,
             }
-            actions.append(
-                AssistantSuggestedAction(
-                    label=f"Apply +{pct_label}% spike in simulator",
-                    action_type="simulate_spike",
-                    payload={
-                        "facility_id": target_pred.facility_id,
-                        "medicine_id": target_pred.medicine_id,
-                        "multiplier": round(spike_mult, 2),
-                    },
+            if ctx.actor_role == UserRole.ADMIN:
+                actions.append(
+                    AssistantSuggestedAction(
+                        label=f"Apply +{pct_label}% spike in simulator",
+                        action_type="simulate_spike",
+                        payload={
+                            "facility_id": target_pred.facility_id,
+                            "medicine_id": target_pred.medicine_id,
+                            "multiplier": round(spike_mult, 2),
+                        },
+                    )
                 )
-            )
-            actions.append(
-                AssistantSuggestedAction(
-                    label="Open Redistribution Plan",
-                    action_type="navigate",
-                    payload={"tab": "redistribution"},
+            if ctx.actor_role != UserRole.VIEWER:
+                actions.append(
+                    AssistantSuggestedAction(
+                        label="Open Redistribution Plan",
+                        action_type="navigate",
+                        payload={"tab": "redistribution"},
+                    )
                 )
-            )
 
     # 2. Expiry & wastage inquiry
     elif any(kw in ql for kw in ("expir", "wast", "fefo", "spoil", "salvage", "save")):
@@ -260,13 +263,14 @@ def answer_assistant_query(
         else:
             answer = "No active cross-facility transfers are currently required for the selected filter."
             bullets.append("Network stock balances are above redistribution thresholds.")
-        actions.append(
-            AssistantSuggestedAction(
-                label="Approve / Manage Transfers",
-                action_type="navigate",
-                payload={"tab": "redistribution"},
+        if ctx.actor_role != UserRole.VIEWER:
+            actions.append(
+                AssistantSuggestedAction(
+                    label="Approve / Manage Transfers",
+                    action_type="navigate",
+                    payload={"tab": "redistribution"},
+                )
             )
-        )
 
     # 4. Procurement / supplier order inquiry
     elif any(kw in ql for kw in ("procure", "order", "buy", "purchase", "supplier", "lead time")):
@@ -285,13 +289,14 @@ def answer_assistant_query(
         else:
             answer = "All facilities remain above their lead-time Reorder Points after planned transfers."
             bullets.append("No emergency supplier orders are required right now.")
-        actions.append(
-            AssistantSuggestedAction(
-                label="Open Procurement Planner",
-                action_type="navigate",
-                payload={"tab": "procurement"},
+        if ctx.actor_role == UserRole.ADMIN:
+            actions.append(
+                AssistantSuggestedAction(
+                    label="Open Procurement Planner",
+                    action_type="navigate",
+                    payload={"tab": "procurement"},
+                )
             )
-        )
 
     # 5. Context-aware root-cause / general executive briefing
     else:

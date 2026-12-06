@@ -61,6 +61,10 @@ def test_rbac_blocks_viewer_and_allows_pharmacist_dispatch():
     )
     assert denied.status_code == 403
 
+    # Pharmacist cannot run admin-only network simulation or procurement
+    sim_denied = client.post("/api/simulate/day", headers={"X-Actor-Role": "pharmacist"})
+    assert sim_denied.status_code == 403
+
     # Pharmacist approves then dispatches
     approved = client.patch(
         f"/api/transfers/{trf_id}/status",

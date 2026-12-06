@@ -134,22 +134,30 @@ describe("MedSupply AI Command Center", () => {
     );
   });
 
-  it("renders KPIs, accessible landmarks, and navigates to Redistribution", async () => {
+  it("adapts navigation and visible data dynamically per role", async () => {
     render(<App />);
 
     await waitFor(() => {
       expect(screen.getByText("Last-Mile Healthcare Supply Intelligence")).toBeInTheDocument();
     });
 
-    expect(screen.getByRole("navigation", { name: "Primary sections" })).toBeInTheDocument();
-    expect(screen.getByRole("main")).toBeInTheDocument();
-    expect(screen.getAllByText("CRITICAL").length).toBeGreaterThan(0);
+    // Default Pharmacist role: shows My Inventory & Transfers, hides Procurement & Audit Trail
+    expect(screen.getByRole("button", { name: /My Inventory/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Transfers/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Procurement/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Audit Trail/i })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Redistribution/i }));
-    expect(
-      screen.getByText("AI-Recommended Redistribution Proposals")
-    ).toBeInTheDocument();
-    expect(screen.getByText("TRF-001")).toBeInTheDocument();
+    // Switch to Admin: reveals Procurement & Audit Trail
+    const roleSelect = screen.getByLabelText("Select operator authorization role");
+    fireEvent.change(roleSelect, { target: { value: "admin" } });
+    expect(screen.getByRole("button", { name: /Procurement/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Audit Trail" })).toBeInTheDocument();
+
+    // Switch to Viewer: hides Inventory, Redistribution, Procurement; keeps Audit Trail
+    fireEvent.change(roleSelect, { target: { value: "viewer" } });
+    expect(screen.queryByRole("button", { name: /Inventory/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Redistribution/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Audit Trail" })).toBeInTheDocument();
   });
 
   it("opens AI Decision Assistant drawer with accessible controls", async () => {

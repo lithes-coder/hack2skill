@@ -33,14 +33,48 @@ import type {
   UserRole,
 } from "./types";
 
-const NAV_ITEMS: { id: NavTab; label: string; Icon: typeof LayoutDashboard }[] = [
-  { id: "dashboard", label: "Dashboard", Icon: LayoutDashboard },
-  { id: "inventory", label: "Inventory", Icon: Boxes },
-  { id: "predictions", label: "Predictions", Icon: TrendingUp },
-  { id: "redistribution", label: "Redistribution", Icon: ArrowLeftRight },
-  { id: "procurement", label: "Procurement", Icon: ShoppingCart },
-  { id: "audit", label: "Audit Trail", Icon: ShieldCheck },
-];
+interface RoleProfile {
+  title: string;
+  scopeSummary: string;
+  tabs: { id: NavTab; label: string; Icon: typeof LayoutDashboard }[];
+}
+
+const ROLE_PROFILES: Record<UserRole, RoleProfile> = {
+  pharmacist: {
+    title: "Pharmacist · Facility Operations",
+    scopeSummary:
+      "Focused on your assigned facility's stock levels, local stockout alerts, batch intake, and incoming/outgoing transfers.",
+    tabs: [
+      { id: "dashboard", label: "Overview", Icon: LayoutDashboard },
+      { id: "inventory", label: "My Inventory", Icon: Boxes },
+      { id: "predictions", label: "Predictions", Icon: TrendingUp },
+      { id: "redistribution", label: "Transfers", Icon: ArrowLeftRight },
+    ],
+  },
+  admin: {
+    title: "Supply Chain Admin · Network Command",
+    scopeSummary:
+      "Full 4-facility regional visibility, cross-hospital redistribution, supplier procurement orders, resilience simulations, and audit logs.",
+    tabs: [
+      { id: "dashboard", label: "Overview", Icon: LayoutDashboard },
+      { id: "inventory", label: "Network Inventory", Icon: Boxes },
+      { id: "predictions", label: "Predictions", Icon: TrendingUp },
+      { id: "redistribution", label: "Redistribution", Icon: ArrowLeftRight },
+      { id: "procurement", label: "Procurement", Icon: ShoppingCart },
+      { id: "audit", label: "Audit Trail", Icon: ShieldCheck },
+    ],
+  },
+  viewer: {
+    title: "Viewer · Read-Only Auditor",
+    scopeSummary:
+      "Read-only executive briefing: inspect network stockout forecasts, transfer topology, and compliance audit history.",
+    tabs: [
+      { id: "dashboard", label: "Overview", Icon: LayoutDashboard },
+      { id: "predictions", label: "Predictions", Icon: TrendingUp },
+      { id: "audit", label: "Audit Trail", Icon: ShieldCheck },
+    ],
+  },
+};
 
 export function App() {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
@@ -51,10 +85,15 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [actorRole, setActorRole] = useState<UserRole>("pharmacist");
+  const [homeFacilityId, setHomeFacilityId] = useState<string>("fac-a");
   const [selectedFacilityId, setSelectedFacilityId] = useState<string | null>(null);
   const [selectedMedicineId, setSelectedMedicineId] = useState<string | null>(null);
   const [selectedPredKey, setSelectedPredKey] = useState<string>("fac-a:med-x");
   const [assistantOpen, setAssistantOpen] = useState<boolean>(false);
+
+  const roleProfile = ROLE_PROFILES[actorRole];
+  const isAdmin = actorRole === "admin";
+  const isPharmacist = actorRole === "pharmacist";
 
   const loadInitial = async () => {
     setLoading(true);
@@ -73,6 +112,16 @@ export function App() {
     void loadInitial();
   }, []);
 
+  const handleRoleChange = (nextRole: UserRole) => {
+    setActorRole(nextRole);
+    const allowedTabs = ROLE_PROFILES[nextRole].tabs.map((t) => t.id);
+    if (!allowedTabs.includes(activeTab)) {
+      setActiveTab("dashboard");
+    }
+    setSelectedFacilityId(nextRole === "pharmacist" ? homeFacilityId : null);
+    setStatusBanner(`Switched workspace to ${ROLE_PROFILES[nextRole].title}.`);
+  };
+
   const runMutation = async (
     action: () => Promise<DashboardSnapshot>,
     successMsg?: string
@@ -90,30 +139,73 @@ export function App() {
     }
   };
 
+  // Scope KPIs & top recommendations based on current Role
+  const scopedView = useMemo(() => {
+    if (!snapshot) return null;
+    const predictions = isPharmacist
+      ? snapshot.predictions.filter((p) => p.facility_id === homeFacilityId)
+      : snapshot.predictions;
+    const expiryRisks = isPharmacist
+      ? snapshot.expiry_risks.filter((e) => e.facility_id === homeFacilityId)
+      : snapshot.expiry_risks;
+    const transfers = isPharmacist
+      ? snapshot.transfers.filter(
+          (t) => t.from_facility_id === homeFacilityId || t.to_facility_id === homeFacilityId
+        )
+      : snapshot.transfers;
+
+    const atRisk7d = predictions.filter(
+      (p) => p.risk_level === "CRITICAL" || p.risk_level === "HIGH"
+    ).length;
+    const critical4d = predictions.filter((p) => p.days_until_stockout <= 4.5).length;
+    const expiringLots = expiryRisks.filter((e) => e.days_to_expiry <= 30 && e.quantity > 0).length;
+    const unitsAtRisk = expiryRisks.reduce((sum, e) => sum + e.units_at_risk, 0);
+    const activeTransfers = transfers.filter(
+      (t) => t.status === "PROPOSED" || t.status === "APPROVED"
+    );
+    const savingsUsd = activeTransfers.reduce((sum, t) => sum + t.estimated_savings_usd, 0);
+
+    return {
+      predictions,
+      transfers,
+      atRisk7d,
+      critical4d,
+      expiringLots,
+      unitsAtRisk,
+      activeTransfersCount: activeTransfers.length,
+      savingsUsd,
+    };
+  }, [snapshot, isPharmacist, homeFacilityId]);
+
   const featuredPrediction = useMemo(() => {
-    if (!snapshot || snapshot.predictions.length === 0) return null;
-    if (selectedFacilityId || selectedMedicineId) {
-      const match = snapshot.predictions.find(
+    if (!scopedView || scopedView.predictions.length === 0) return null;
+    const facFilter = isPharmacist ? homeFacilityId : selectedFacilityId;
+    if (facFilter || selectedMedicineId) {
+      const match = scopedView.predictions.find(
         (p) =>
-          (!selectedFacilityId || p.facility_id === selectedFacilityId) &&
+          (!facFilter || p.facility_id === facFilter) &&
           (!selectedMedicineId || p.medicine_id === selectedMedicineId)
       );
       if (match) return match;
     }
     return (
-      snapshot.predictions.find((p) => `${p.facility_id}:${p.medicine_id}` === selectedPredKey) ??
-      snapshot.predictions[0]
+      scopedView.predictions.find(
+        (p) => `${p.facility_id}:${p.medicine_id}` === selectedPredKey
+      ) ?? scopedView.predictions[0]
     );
-  }, [snapshot, selectedFacilityId, selectedMedicineId, selectedPredKey]);
+  }, [scopedView, isPharmacist, homeFacilityId, selectedFacilityId, selectedMedicineId, selectedPredKey]);
 
   const handleAssistantAction = (action: AssistantSuggestedAction) => {
+    const allowedTabs = roleProfile.tabs.map((t) => t.id);
     if (action.action_type === "navigate") {
-      setActiveTab(action.payload.tab as NavTab);
+      const targetTab = action.payload.tab as NavTab;
+      if (allowedTabs.includes(targetTab)) {
+        setActiveTab(targetTab);
+      }
     } else if (action.action_type === "filter_medicine") {
-      const medId = String(action.payload.medicine_id);
-      setSelectedMedicineId(medId);
+      setSelectedMedicineId(String(action.payload.medicine_id));
       setActiveTab("predictions");
-    } else if (action.action_type === "simulate_spike") {
+    } else if (action.action_type === "simulate_spike" && isAdmin) {
       void runMutation(
         () =>
           apiClient.simulateSpike(
@@ -139,7 +231,7 @@ export function App() {
       </a>
 
       <div className="flex min-h-screen flex-col lg:flex-row">
-        {/* Sidebar Navigation */}
+        {/* Role-Adaptive Sidebar Navigation */}
         <aside className="border-b border-navy-800 bg-navy-900/95 lg:w-64 lg:shrink-0 lg:border-b-0 lg:border-r">
           <div className="flex items-center justify-between px-5 py-4 lg:border-b lg:border-navy-800">
             <div className="flex items-center gap-2.5">
@@ -154,7 +246,7 @@ export function App() {
           </div>
 
           <nav aria-label="Primary sections" className="flex gap-1 overflow-x-auto px-3 py-2 lg:flex-col lg:py-4">
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
+            {roleProfile.tabs.map(({ id, label, Icon }) => {
               const active = activeTab === id;
               return (
                 <button
@@ -175,59 +267,33 @@ export function App() {
             })}
           </nav>
 
-          {snapshot && (
-            <div className="hidden border-t border-navy-800 p-4 lg:block">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Active Scenario
-              </p>
-              <p className="mt-1 text-xs font-medium text-slate-100">{snapshot.scenario_name}</p>
-              <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                {snapshot.scenario_description}
-              </p>
-            </div>
-          )}
+          <div className="hidden border-t border-navy-800 p-4 lg:block">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+              {roleProfile.title}
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              {roleProfile.scopeSummary}
+            </p>
+          </div>
         </aside>
 
         {/* Main Workspace */}
         <div className="flex flex-1 flex-col">
-          <header className="border-b border-navy-800 bg-navy-900/70 px-5 py-3.5 backdrop-blur">
+          <header className="border-b border-navy-800 bg-navy-900/70 px-6 py-4 backdrop-blur">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="text-lg font-bold text-white sm:text-xl">
                   Last-Mile Healthcare Supply Intelligence
                 </h1>
-                <p className="text-xs text-slate-300">
+                <p className="text-xs text-slate-400">
                   {snapshot
-                    ? `Simulation Day ${snapshot.simulation_day} · ${snapshot.kpis.total_facilities} Facilities Connected`
+                    ? `${snapshot.scenario_name} · Day ${snapshot.simulation_day}`
                     : "Connecting to intelligence engine..."}
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {/* Scenario Selector */}
-                <div>
-                  <label htmlFor="scenario-select" className="sr-only">
-                    Select simulation scenario
-                  </label>
-                  <select
-                    id="scenario-select"
-                    value={snapshot?.scenario_id ?? "ps_benchmark"}
-                    disabled={busy || !snapshot}
-                    onChange={(e) =>
-                      void runMutation(
-                        () => apiClient.switchScenario(e.target.value as ScenarioId),
-                        `Switched scenario to ${e.target.options[e.target.selectedIndex].text}.`
-                      )
-                    }
-                    className="rounded-lg border border-navy-700 bg-navy-950 px-2.5 py-1.5 text-xs text-slate-100"
-                  >
-                    <option value="ps_benchmark">PS Benchmark (Facilities A, B, C & D)</option>
-                    <option value="outbreak_surge">Respiratory Outbreak Surge</option>
-                    <option value="cold_chain_expiry">Cold-Chain & Expiry Crisis</option>
-                  </select>
-                </div>
-
-                {/* Role Selector */}
+                {/* Role Switcher */}
                 <div>
                   <label htmlFor="role-select" className="sr-only">
                     Select operator authorization role
@@ -235,34 +301,85 @@ export function App() {
                   <select
                     id="role-select"
                     value={actorRole}
-                    onChange={(e) => setActorRole(e.target.value as UserRole)}
-                    className="rounded-lg border border-navy-700 bg-navy-950 px-2.5 py-1.5 text-xs text-slate-100"
+                    onChange={(e) => handleRoleChange(e.target.value as UserRole)}
+                    className="rounded-xl border border-sky-500/40 bg-navy-950 px-3 py-1.5 text-xs font-medium text-sky-200"
                   >
-                    <option value="pharmacist">Role: Pharmacist</option>
-                    <option value="admin">Role: Supply Admin</option>
-                    <option value="viewer">Role: Viewer (Read-Only)</option>
+                    <option value="pharmacist">Role: Pharmacist (Facility Ops)</option>
+                    <option value="admin">Role: Supply Admin (Full Network)</option>
+                    <option value="viewer">Role: Viewer (Read-Only Auditor)</option>
                   </select>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={busy || !snapshot || actorRole === "viewer"}
-                  onClick={() =>
-                    void runMutation(
-                      () => apiClient.simulateDay(actorRole),
-                      "Advanced simulation by 1 day (FEFO consumption & batch aging applied)."
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-navy-700 bg-navy-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:border-sky-500/60 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <FastForward className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
-                  <span>Simulate +1 Day</span>
-                </button>
+                {/* Pharmacist Home Facility Selector */}
+                {isPharmacist && snapshot && (
+                  <div>
+                    <label htmlFor="home-fac-select" className="sr-only">
+                      Select assigned pharmacy facility
+                    </label>
+                    <select
+                      id="home-fac-select"
+                      value={homeFacilityId}
+                      onChange={(e) => {
+                        setHomeFacilityId(e.target.value);
+                        setSelectedFacilityId(e.target.value);
+                      }}
+                      className="rounded-xl border border-navy-700 bg-navy-950 px-3 py-1.5 text-xs text-slate-100"
+                    >
+                      {snapshot.facilities.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          Assigned: {f.short_code}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {/* Admin-only Scenario & Clock Controls */}
+                {isAdmin && (
+                  <>
+                    <div>
+                      <label htmlFor="scenario-select" className="sr-only">
+                        Select simulation scenario
+                      </label>
+                      <select
+                        id="scenario-select"
+                        value={snapshot?.scenario_id ?? "ps_benchmark"}
+                        disabled={busy || !snapshot}
+                        onChange={(e) =>
+                          void runMutation(
+                            () => apiClient.switchScenario(e.target.value as ScenarioId),
+                            `Loaded scenario: ${e.target.options[e.target.selectedIndex].text}.`
+                          )
+                        }
+                        className="rounded-xl border border-navy-700 bg-navy-950 px-3 py-1.5 text-xs text-slate-100"
+                      >
+                        <option value="ps_benchmark">PS Reference Network</option>
+                        <option value="outbreak_surge">Outbreak Demand Surge</option>
+                        <option value="cold_chain_expiry">Cold-Chain Expiry Crisis</option>
+                      </select>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busy || !snapshot}
+                      onClick={() =>
+                        void runMutation(
+                          () => apiClient.simulateDay(actorRole),
+                          "Simulated +1 day of FEFO consumption and batch aging."
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-navy-700 bg-navy-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:border-sky-500/60 disabled:opacity-50"
+                    >
+                      <FastForward className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                      <span>+1 Day</span>
+                    </button>
+                  </>
+                )}
 
                 <button
                   type="button"
                   onClick={() => setAssistantOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
                 >
                   <Bot className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>AI Assistant</span>
@@ -271,7 +388,7 @@ export function App() {
             </div>
           </header>
 
-          <main id="main-content" className="flex-1 space-y-6 p-5">
+          <main id="main-content" className="flex-1 space-y-6 p-6">
             {error && (
               <div
                 role="alert"
@@ -292,7 +409,7 @@ export function App() {
               <div
                 role="status"
                 aria-live="polite"
-                className="flex items-center justify-between rounded-xl border border-emerald-500/50 bg-emerald-950/60 px-4 py-2.5 text-xs text-emerald-100"
+                className="flex items-center justify-between rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-4 py-2.5 text-xs text-emerald-100"
               >
                 <span>{statusBanner}</span>
                 <button
@@ -300,76 +417,81 @@ export function App() {
                   onClick={() => setStatusBanner(null)}
                   className="text-xs underline"
                 >
-                  Clear
+                  Dismiss
                 </button>
               </div>
             )}
 
-            {loading || !snapshot ? (
+            {loading || !snapshot || !scopedView ? (
               <div className="flex items-center gap-2 text-sm text-slate-300">
                 <RefreshCw className="h-4 w-4 animate-spin text-sky-400" aria-hidden="true" />
                 <span>Loading network intelligence...</span>
               </div>
             ) : (
               <>
-                {/* Top KPI Strip */}
-                <section aria-label="Key performance metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                  <div className="rounded-2xl border border-navy-700 bg-navy-900/90 p-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-slate-300">Total Medicines Tracked</span>
-                      <Pill className="h-4 w-4 text-sky-400" aria-hidden="true" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-white">
-                      {snapshot.kpis.total_medicines_tracked}
-                    </p>
-                    <p className="mt-1 text-xs text-slate-400">
-                      Across {snapshot.kpis.total_facilities} healthcare facilities
-                    </p>
-                  </div>
-
-                  <div className="rounded-2xl border border-rose-500/40 bg-navy-900/90 p-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-slate-300">At Risk of Stockout (&le;7d)</span>
-                      <AlertTriangle className="h-4 w-4 text-rose-400" aria-hidden="true" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-rose-300">
-                      {snapshot.kpis.at_risk_within_7_days}
-                    </p>
-                    <p className="mt-1 text-xs text-rose-200/80">
-                      {snapshot.kpis.critical_within_4_days} critical (&le;4.5 days)
-                    </p>
-                  </div>
-
-                  <div className="rounded-2xl border border-amber-500/40 bg-navy-900/90 p-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-slate-300">Expiring Soon (&le;30d)</span>
-                      <Clock className="h-4 w-4 text-amber-400" aria-hidden="true" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-amber-300">
-                      {snapshot.kpis.expiring_soon_within_30_days} lots
-                    </p>
-                    <p className="mt-1 text-xs text-amber-200/80">
-                      {snapshot.kpis.units_at_expiry_risk} units projected unused locally
-                    </p>
-                  </div>
-
-                  <div className="rounded-2xl border border-emerald-500/40 bg-navy-900/90 p-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-slate-300">Suggested Transfers</span>
-                      <ArrowLeftRight className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                    </div>
-                    <p className="mt-2 text-2xl font-bold text-emerald-300">
-                      {snapshot.kpis.suggested_transfers_count}
-                    </p>
-                    <p className="mt-1 text-xs text-emerald-200/80">
-                      Est. ${snapshot.kpis.potential_savings_usd.toLocaleString()} wastage saved
-                    </p>
-                  </div>
-                </section>
-
-                {/* Tab Content */}
                 {activeTab === "dashboard" && (
                   <div className="space-y-6">
+                    {/* Crisp 4-Card KPI Row */}
+                    <section
+                      aria-label="Key performance metrics"
+                      className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"
+                    >
+                      <div className="rounded-2xl border border-navy-700 bg-navy-900/90 p-5">
+                        <div className="flex items-center justify-between text-xs text-slate-400">
+                          <span>{isPharmacist ? "Facility Medicines" : "Medicines Tracked"}</span>
+                          <Pill className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-white">
+                          {snapshot.kpis.total_medicines_tracked}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">
+                          {isPharmacist
+                            ? snapshot.facilities.find((f) => f.id === homeFacilityId)?.short_code
+                            : `${snapshot.kpis.total_facilities} connected facilities`}
+                        </p>
+                      </div>
+
+                      <div className="rounded-2xl border border-rose-500/40 bg-navy-900/90 p-5">
+                        <div className="flex items-center justify-between text-xs text-slate-400">
+                          <span>Stockout Risk (&le;7d)</span>
+                          <AlertTriangle className="h-4 w-4 text-rose-400" aria-hidden="true" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-rose-300">
+                          {scopedView.atRisk7d}
+                        </p>
+                        <p className="mt-1 text-xs text-rose-200/80">
+                          {scopedView.critical4d} critical (&le;4.5d)
+                        </p>
+                      </div>
+
+                      <div className="rounded-2xl border border-amber-500/40 bg-navy-900/90 p-5">
+                        <div className="flex items-center justify-between text-xs text-slate-400">
+                          <span>Expiring Soon (&le;30d)</span>
+                          <Clock className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-amber-300">
+                          {scopedView.expiringLots} lots
+                        </p>
+                        <p className="mt-1 text-xs text-amber-200/80">
+                          {scopedView.unitsAtRisk}u wastage risk
+                        </p>
+                      </div>
+
+                      <div className="rounded-2xl border border-emerald-500/40 bg-navy-900/90 p-5">
+                        <div className="flex items-center justify-between text-xs text-slate-400">
+                          <span>Active Transfers</span>
+                          <ArrowLeftRight className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                        </div>
+                        <p className="mt-2 text-2xl font-bold text-emerald-300">
+                          {scopedView.activeTransfersCount}
+                        </p>
+                        <p className="mt-1 text-xs text-emerald-200/80">
+                          ${scopedView.savingsUsd.toLocaleString()} wastage prevented
+                        </p>
+                      </div>
+                    </section>
+
+                    {/* Clean 2-Column Visuals */}
                     <div className="grid gap-5 xl:grid-cols-12">
                       <section className="rounded-2xl border border-navy-700 bg-navy-900/90 p-5 xl:col-span-6">
                         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -393,7 +515,7 @@ export function App() {
                             }}
                             className="rounded-lg border border-navy-700 bg-navy-950 px-2.5 py-1 text-xs text-slate-200"
                           >
-                            {snapshot.predictions.slice(0, 10).map((p) => (
+                            {scopedView.predictions.slice(0, 8).map((p) => (
                               <option
                                 key={`${p.facility_id}:${p.medicine_id}`}
                                 value={`${p.facility_id}:${p.medicine_id}`}
@@ -410,108 +532,140 @@ export function App() {
                       <section className="rounded-2xl border border-navy-700 bg-navy-900/90 p-5 xl:col-span-6">
                         <div className="mb-3 flex items-center justify-between">
                           <h2 className="text-base font-semibold text-slate-100">
-                            Facility Inventory & Transfer Topology
+                            Supply Network Topology
                           </h2>
-                          {selectedFacilityId && (
+                          {!isPharmacist && selectedFacilityId && (
                             <button
                               type="button"
                               onClick={() => setSelectedFacilityId(null)}
                               className="text-xs text-sky-300 underline"
                             >
-                              Clear filter
+                              Show all
                             </button>
                           )}
                         </div>
                         <NetworkMap
                           facilities={snapshot.facilities}
                           predictions={snapshot.predictions}
-                          transfers={snapshot.transfers}
-                          selectedFacilityId={selectedFacilityId}
-                          onSelectFacility={(id) =>
-                            setSelectedFacilityId((prev) => (prev === id ? null : id))
-                          }
+                          transfers={scopedView.transfers}
+                          selectedFacilityId={isPharmacist ? homeFacilityId : selectedFacilityId}
+                          onSelectFacility={(id) => {
+                            if (isPharmacist) {
+                              setHomeFacilityId(id);
+                            } else {
+                              setSelectedFacilityId((prev) => (prev === id ? null : id));
+                            }
+                          }}
                         />
                       </section>
                     </div>
 
-                    {/* AI Recommendations Feed */}
+                    {/* Concise Role-Relevant Priority Actions */}
                     <section className="rounded-2xl border border-navy-700 bg-navy-900/90 p-5">
-                      <div className="mb-4 flex items-center gap-2">
+                      <div className="mb-3 flex items-center gap-2">
                         <Sparkles className="h-4 w-4 text-sky-400" aria-hidden="true" />
                         <h2 className="text-base font-semibold text-slate-100">
-                          AI Recommendations & Priority Actions
+                          Recommended Next Actions
                         </h2>
                       </div>
                       <div className="grid gap-4 md:grid-cols-3">
-                        {/* Card 1: Prevent Stockout */}
-                        {snapshot.predictions[0] && (
+                        {scopedView.predictions[0] && (
                           <article className="flex flex-col justify-between rounded-xl border border-rose-500/40 bg-navy-950/70 p-4">
-                            <div className="space-y-2">
-                              <RiskBadge level={snapshot.predictions[0].risk_level} compact />
+                            <div className="space-y-1.5">
+                              <RiskBadge level={scopedView.predictions[0].risk_level} compact />
                               <h3 className="text-sm font-semibold text-white">
-                                Prevent Stockout: {snapshot.predictions[0].medicine_name}
+                                {scopedView.predictions[0].medicine_name}
                               </h3>
                               <p className="text-xs text-slate-300">
-                                {snapshot.predictions[0].explanation}
+                                {scopedView.predictions[0].facility_name}:{" "}
+                                <strong>
+                                  {scopedView.predictions[0].days_until_stockout.toFixed(1)} days
+                                </strong>{" "}
+                                left ({scopedView.predictions[0].current_stock} units).
                               </p>
                             </div>
                             <button
                               type="button"
                               onClick={() => setActiveTab("predictions")}
-                              className="mt-4 w-full rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+                              className="mt-3 w-full rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
                             >
                               Inspect Forecast
                             </button>
                           </article>
                         )}
 
-                        {/* Card 2: Redistribute */}
-                        {snapshot.transfers[0] && (
+                        {actorRole !== "viewer" && scopedView.transfers[0] && (
                           <article className="flex flex-col justify-between rounded-xl border border-emerald-500/40 bg-navy-950/70 p-4">
-                            <div className="space-y-2">
+                            <div className="space-y-1.5">
                               <span className="inline-block rounded-full border border-emerald-500/50 bg-emerald-950 px-2 py-0.5 text-[11px] font-semibold text-emerald-200">
-                                REDISTRIBUTE ({snapshot.transfers[0].status})
+                                TRANSFER ({scopedView.transfers[0].status})
                               </span>
                               <h3 className="text-sm font-semibold text-white">
-                                Transfer {snapshot.transfers[0].quantity} units{" "}
-                                {snapshot.transfers[0].from_facility_name.split(" (")[0]} →{" "}
-                                {snapshot.transfers[0].to_facility_name.split(" (")[0]}
+                                Move {scopedView.transfers[0].quantity}u{" "}
+                                {scopedView.transfers[0].from_facility_name.split(" (")[0]} →{" "}
+                                {scopedView.transfers[0].to_facility_name.split(" (")[0]}
                               </h3>
                               <p className="text-xs text-slate-300">
-                                {snapshot.transfers[0].rationale}
+                                Extends coverage from{" "}
+                                {scopedView.transfers[0].recipient_days_before.toFixed(1)}d to{" "}
+                                {scopedView.transfers[0].recipient_days_after.toFixed(1)}d.
                               </p>
                             </div>
                             <button
                               type="button"
                               onClick={() => setActiveTab("redistribution")}
-                              className="mt-4 w-full rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                              className="mt-3 w-full rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
                             >
-                              Review Transfer Plan
+                              Review Transfer
                             </button>
                           </article>
                         )}
 
-                        {/* Card 3: Procurement */}
-                        {snapshot.procurements[0] && (
+                        {isAdmin && snapshot.procurements[0] && (
                           <article className="flex flex-col justify-between rounded-xl border border-sky-500/40 bg-navy-950/70 p-4">
-                            <div className="space-y-2">
+                            <div className="space-y-1.5">
                               <span className="inline-block rounded-full border border-sky-500/50 bg-sky-950 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
                                 PROCUREMENT ({snapshot.procurements[0].urgency})
                               </span>
                               <h3 className="text-sm font-semibold text-white">
-                                Order {snapshot.procurements[0].recommended_order_qty} units of{" "}
+                                Order {snapshot.procurements[0].recommended_order_qty}u{" "}
                                 {snapshot.procurements[0].medicine_name}
                               </h3>
                               <p className="text-xs text-slate-300">
-                                {snapshot.procurements[0].rationale}
+                                {snapshot.procurements[0].facility_name} · Lead{" "}
+                                {snapshot.procurements[0].lead_time_days}d · $
+                                {snapshot.procurements[0].estimated_cost_usd.toLocaleString()}
                               </p>
                             </div>
                             <button
                               type="button"
                               onClick={() => setActiveTab("procurement")}
-                              className="mt-4 w-full rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                              className="mt-3 w-full rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
                             >
-                              Open Procurement Planner
+                              Open Procurement
+                            </button>
+                          </article>
+                        )}
+
+                        {actorRole === "viewer" && (
+                          <article className="flex flex-col justify-between rounded-xl border border-sky-500/40 bg-navy-950/70 p-4">
+                            <div className="space-y-1.5">
+                              <span className="inline-block rounded-full border border-sky-500/50 bg-sky-950 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                                GOVERNANCE AUDIT
+                              </span>
+                              <h3 className="text-sm font-semibold text-white">
+                                {snapshot.audit_log.length} Recorded Decisions
+                              </h3>
+                              <p className="text-xs text-slate-300">
+                                Inspect authorized transfer approvals, batch updates, and orders.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab("audit")}
+                              className="mt-3 w-full rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                            >
+                              View Audit Trail
                             </button>
                           </article>
                         )}
@@ -520,10 +674,11 @@ export function App() {
                   </div>
                 )}
 
-                {activeTab === "inventory" && (
+                {activeTab === "inventory" && actorRole !== "viewer" && (
                   <InventoryView
                     snapshot={snapshot}
                     actorRole={actorRole}
+                    homeFacilityId={homeFacilityId}
                     busy={busy}
                     onAddBatch={(payload) =>
                       runMutation(
@@ -549,15 +704,18 @@ export function App() {
                 {activeTab === "predictions" && (
                   <PredictionsView
                     snapshot={snapshot}
+                    actorRole={actorRole}
+                    homeFacilityId={homeFacilityId}
                     selectedPredictionKey={selectedPredKey}
                     onSelectPredictionKey={setSelectedPredKey}
                   />
                 )}
 
-                {activeTab === "redistribution" && (
+                {activeTab === "redistribution" && actorRole !== "viewer" && (
                   <RedistributionView
                     snapshot={snapshot}
                     actorRole={actorRole}
+                    homeFacilityId={homeFacilityId}
                     busy={busy}
                     onUpdateStatus={(trfId, status) =>
                       runMutation(
@@ -578,7 +736,7 @@ export function App() {
                   />
                 )}
 
-                {activeTab === "procurement" && (
+                {activeTab === "procurement" && isAdmin && (
                   <ProcurementView
                     snapshot={snapshot}
                     actorRole={actorRole}
@@ -592,7 +750,9 @@ export function App() {
                   />
                 )}
 
-                {activeTab === "audit" && <AuditView entries={snapshot.audit_log} />}
+                {activeTab === "audit" && (isAdmin || actorRole === "viewer") && (
+                  <AuditView entries={snapshot.audit_log} />
+                )}
               </>
             )}
           </main>
@@ -603,7 +763,7 @@ export function App() {
         isOpen={assistantOpen}
         onClose={() => setAssistantOpen(false)}
         activeTab={activeTab}
-        selectedFacilityId={selectedFacilityId}
+        selectedFacilityId={isPharmacist ? homeFacilityId : selectedFacilityId}
         selectedMedicineId={selectedMedicineId}
         actorRole={actorRole}
         onAction={handleAssistantAction}

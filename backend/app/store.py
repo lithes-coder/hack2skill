@@ -70,13 +70,22 @@ class SupplyChainStore:
         self._audit_log.insert(0, entry)
         self._audit_log = self._audit_log[:100]
 
-    def _require_operator_role(self, role: UserRole, action_name: str) -> None:
+    def _require_operator_role(
+        self, role: UserRole, action_name: str, admin_only: bool = False
+    ) -> None:
         if role == UserRole.VIEWER:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
                     f"Authorization denied: '{role.value}' role cannot {action_name}. "
                     "Switch to Pharmacist or Supply Chain Admin."
+                ),
+            )
+        if admin_only and role != UserRole.ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Admin authorization required: '{role.value}' role cannot {action_name}."
                 ),
             )
 
@@ -190,7 +199,7 @@ class SupplyChainStore:
 
     def inject_demand_spike(self, req: DemandSpikeRequest, role: UserRole) -> DashboardSnapshot:
         with self._lock:
-            self._require_operator_role(role, "modify demand forecasts")
+            self._require_operator_role(role, "modify demand forecasts", admin_only=True)
             fac = self._find_facility(req.facility_id)
             med = self._find_medicine(req.medicine_id)
             updated = False
@@ -212,7 +221,7 @@ class SupplyChainStore:
     def simulate_day(self, role: UserRole) -> DashboardSnapshot:
         """Advance simulation by 1 day using FEFO consumption and batch aging."""
         with self._lock:
-            self._require_operator_role(role, "advance simulation clock")
+            self._require_operator_role(role, "advance simulation clock", admin_only=True)
             predictions = predict_stockouts(
                 self._facilities, self._medicines, self._batches, self._consumption
             )
@@ -249,7 +258,7 @@ class SupplyChainStore:
 
     def toggle_facility_offline(self, facility_id: str, is_offline: bool, role: UserRole) -> DashboardSnapshot:
         with self._lock:
-            self._require_operator_role(role, "change facility operational status")
+            self._require_operator_role(role, "change facility operational status", admin_only=True)
             fac = self._find_facility(facility_id)
             fac.is_offline = is_offline
             state_label = "OFFLINE (disrupted)" if is_offline else "ONLINE"
@@ -417,7 +426,7 @@ class SupplyChainStore:
 
     def submit_procurement(self, rec_id: str, role: UserRole) -> DashboardSnapshot:
         with self._lock:
-            self._require_operator_role(role, "submit purchase orders")
+            self._require_operator_role(role, "submit purchase orders", admin_only=True)
             snap = self.snapshot()
             rec = next((p for p in snap.procurements if p.id == rec_id), None)
             if rec is None:
